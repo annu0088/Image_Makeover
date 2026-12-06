@@ -1,0 +1,4 @@
+content_dir: D:\AI projects\Image_Makeover\content_data
+style_dir: D:\AI projects\Image_Makeover\style_data
+vgg: D:\AI projects\Image_Makeover\vgg_normalised.pth
+experiment: experiment2
