@@ -102,8 +102,20 @@ connects directly to Atlas from the server with PyMongo; a browser-side API key
 is not used. In Render, add `MONGODB_URI` and (optionally)
 `MONGODB_DATABASE` under the service's **Environment** settings instead of
 uploading `.env`. Keep the connection string private; `.env` is gitignored.
-Allow the Render service to connect to the Atlas cluster in Atlas Network
-Access.
+After changing environment variables, redeploy the Render service. Allow the
+Render service's outbound IP addresses to connect to the Atlas cluster in Atlas
+Network Access. The database connection is made by Render, not by each
+visitor's device, so one working server-side configuration serves all devices.
+
+If Render reports a DNS resolution timeout for a `mongodb+srv://` URI, verify
+that the URI in Render matches the current Atlas connection string and that the
+cluster is running. If the timeout persists, copy the **Standard Connection
+String** (`mongodb://...`) from Atlas's **Connect → Drivers** dialog and set
+that complete string as `MONGODB_URI` in Render; do not construct or simplify
+the host list yourself. Save the setting and redeploy. Atlas Network Access
+must still allow the Render service's outbound IP addresses. A DNS timeout
+occurs before Atlas checks that network-access rule, so changing the rule alone
+will not fix DNS resolution.
 
 The app creates these collections and indexes automatically:
 
@@ -163,7 +175,10 @@ Image_Makeover/
 - **Checkpoint not found:** Confirm both model files are present under `models/`
   in the deployed service or set `VGG_CHECKPOINT` and `DECODER_CHECKPOINT`.
 - **MongoDB connection failed:** Set `MONGODB_URI` in the local environment or
-  Render service settings, and allow the service to access the Atlas cluster.
+  Render service settings, confirm the Atlas cluster is running, and allow the
+  Render service's outbound IP addresses in Atlas Network Access. For a
+  persistent `mongodb+srv://` DNS resolution timeout on Render, use the
+  Standard Connection String from Atlas as described above, then redeploy.
 - **Slow processing:** CPU inference is supported but can be slower; install a
   compatible CUDA-enabled PyTorch build to use an NVIDIA GPU.
 - **Forgot the local password:** Stop Streamlit, remove `.streamlit/auth.db`,
