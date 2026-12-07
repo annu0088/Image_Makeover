@@ -1,22 +1,18 @@
+import base64
 from io import BytesIO
 import hashlib
 import hmac
+from html import escape
 import os
 from pathlib import Path
 import secrets
 import sqlite3
 
 import streamlit as st
-import torch
 from PIL import Image
-from torchvision import transforms
-
-from utils.models import VGGEncoder, Decoder
-from utils.utils import adaptive_instance_normalization
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 AUTH_DB = BASE_DIR / ".streamlit" / "auth.db"
 PASSWORD_HASH_ITERATIONS = 600_000
 
@@ -33,10 +29,13 @@ def resolve_checkpoint(explicit_path, candidates):
 
 
 @st.cache_resource
-def load_models(vgg_path, decoder_path):
-    encoder = VGGEncoder(str(vgg_path)).to(DEVICE)
-    decoder = Decoder().to(DEVICE)
-    decoder_state = torch.load(str(decoder_path), map_location=DEVICE)
+def load_models(vgg_path, decoder_path, device):
+    import torch
+    from utils.models import Decoder, VGGEncoder
+
+    encoder = VGGEncoder(str(vgg_path)).to(device)
+    decoder = Decoder().to(device)
+    decoder_state = torch.load(str(decoder_path), map_location=device)
     if not isinstance(decoder_state, dict):
         raise TypeError("The decoder checkpoint must contain a state dictionary")
     if "state_dict" in decoder_state:
@@ -53,6 +52,10 @@ def load_models(vgg_path, decoder_path):
 
 
 def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
+    import torch
+    from torchvision import transforms
+    from utils.utils import adaptive_instance_normalization
+
     content_transform = transforms.Compose([
         transforms.Resize(512),
         transforms.ToTensor()
@@ -79,7 +82,17 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
 
 
 def display_image(image, caption):
-    st.image(image, caption=caption, use_container_width=True)
+    preview = image.copy()
+    preview.thumbnail((768, 768), Image.Resampling.LANCZOS)
+    buffer = BytesIO()
+    preview.save(buffer, format="JPEG", quality=82, optimize=True)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    safe_caption = escape(caption)
+    st.html(
+        f'<figure class="image-preview">'
+        f'<img src="data:image/jpeg;base64,{encoded}" alt="{safe_caption}">'
+        f'<figcaption>{safe_caption}</figcaption></figure>'
+    )
 
 
 def add_visual_style():
@@ -101,13 +114,8 @@ def add_visual_style():
             color: var(--ink);
             font-family: 'Segoe UI', sans-serif;
         }
-        [data-testid="stHeader"] {
-            position: fixed;
-            top: 0;
-            z-index: 999990;
-            background: rgba(9, 8, 22, .9);
-            border-bottom: 1px solid var(--line);
-            backdrop-filter: blur(16px);
+        [data-testid="stHeader"], #MainMenu, footer {
+            display: none !important;
         }
         [data-testid="stAppViewContainer"]::before {
             content: "";
@@ -129,7 +137,7 @@ def add_visual_style():
             content: "";
             position: fixed;
             inset: 0;
-            z-index: 999980;
+            z-index: 0;
             pointer-events: none;
             background:
                 linear-gradient(90deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) left top / 100% 4px no-repeat,
@@ -156,11 +164,11 @@ def add_visual_style():
             padding-top: 4.5rem;
         }
         [data-testid="stMainBlockContainer"]:has(.st-key-app-navbar) {
-            padding-top: 8rem;
+            padding-top: 5rem;
         }
         .st-key-app-navbar {
             position: fixed !important;
-            top: 60px !important;
+            top: 0 !important;
             left: 0 !important;
             right: 0 !important;
             z-index: 999980 !important;
@@ -340,17 +348,30 @@ def add_visual_style():
             background: rgba(15, 14, 33, .55);
             border-color: var(--line);
         }
-        [data-testid="stImage"] img {
+        .image-preview {
+            width: 100%;
+            margin: 0;
+        }
+        .image-preview img {
+            display: block;
+            width: 100%;
             max-height: 520px;
             object-fit: contain;
             border: 1px solid rgba(220, 210, 255, .14);
             border-radius: 16px;
+            background: rgba(15, 14, 33, .85);
             transition: transform .28s ease, box-shadow .28s ease, border-color .28s ease;
         }
-        [data-testid="stImage"] img:hover {
+        .image-preview img:hover {
             transform: translateY(-4px) scale(1.015);
             border-color: rgba(180, 143, 255, .75);
             box-shadow: 0 14px 34px rgba(119, 73, 255, .25);
+        }
+        .image-preview figcaption {
+            padding: .55rem .15rem .8rem;
+            color: var(--muted);
+            text-align: center;
+            font-size: .9rem;
         }
         [data-testid="stButton"] button[kind="primary"],
         [data-testid="stFormSubmitButton"] button,
@@ -394,11 +415,19 @@ def add_visual_style():
         }
         @media (max-width: 640px) {
             [data-testid="stMainBlockContainer"]:has(.st-key-app-navbar) {
-                padding-top: 8.5rem;
+                padding-top: 5rem;
             }
             .st-key-app-navbar {
                 padding-right: 1rem;
                 padding-left: 1rem;
+            }
+            .st-key-upload-grid [data-testid="stHorizontalBlock"] {
+                flex-direction: column;
+            }
+            .st-key-upload-grid [data-testid="column"] {
+                width: 100% !important;
+                flex: 1 1 100% !important;
+                min-width: 100% !important;
             }
         }
         </style>
@@ -460,9 +489,54 @@ def login_gate():
         return True
 
     account = get_local_account()
-    if account is None:
-        columns = st.columns([1, 1.2, 1])
-        with columns[1]:
+    columns = st.columns([1, 1.2, 1])
+    with columns[1]:
+        sign_in_tab, create_account_tab = st.tabs(["Sign in", "Create account"])
+        with sign_in_tab:
+            with st.container(border=True):
+                st.markdown(
+                    """
+                    <div class="auth-card">
+                        <h1>Welcome to Image Makeover</h1>
+                        <p>Sign in to turn your photos into something extraordinary.</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                if account is None:
+                    st.info("No account yet. Create one using the Create account tab.")
+                else:
+                    if st.session_state.pop("account_created", False):
+                        st.success("Account created. Sign in to continue.")
+
+                    with st.form("login_form", border=False):
+                        username = st.text_input("Username")
+                        password = st.text_input("Password", type="password")
+                        submitted = st.form_submit_button(
+                            "Sign in",
+                            type="primary",
+                            width="stretch",
+                        )
+
+                    if submitted:
+                        expected_username, salt, expected_hash = account
+                        candidate_hash = hashlib.pbkdf2_hmac(
+                            "sha256",
+                            password.encode("utf-8"),
+                            salt,
+                            PASSWORD_HASH_ITERATIONS,
+                        )
+                        username_matches = hmac.compare_digest(
+                            username.encode("utf-8"),
+                            expected_username.encode("utf-8"),
+                        )
+                        password_matches = hmac.compare_digest(candidate_hash, expected_hash)
+                        if username_matches and password_matches:
+                            st.session_state.authenticated = True
+                            st.rerun()
+                        st.error("Incorrect username or password.")
+
+        with create_account_tab:
             with st.container(border=True):
                 st.markdown(
                     """
@@ -484,52 +558,19 @@ def login_gate():
                     )
 
                 if submitted:
-                    username = username.strip()
-                    if not username:
-                        st.error("Enter a username.")
-                    elif len(password) < 12:
-                        st.error("Choose a password with at least 12 characters.")
-                    elif password != confirm_password:
-                        st.error("The passwords do not match.")
-                    elif create_local_account(username, password):
-                        st.session_state.account_created = True
-                        st.rerun()
-        return False
-
-    columns = st.columns([1, 1.2, 1])
-    with columns[1]:
-        with st.container(border=True):
-            st.markdown(
-                """
-                <div class="auth-card">
-                    <h1>Welcome to Image Makeover</h1>
-                    <p>Sign in to turn your photos into something extraordinary.</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            if st.session_state.pop("account_created", False):
-                st.success("Account created. Sign in to continue.")
-
-            with st.form("login_form", border=False):
-                username = st.text_input("Username")
-                password = st.text_input("Password", type="password")
-                submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
-
-            if submitted:
-                expected_username, salt, expected_hash = account
-                candidate_hash = hashlib.pbkdf2_hmac(
-                    "sha256",
-                    password.encode("utf-8"),
-                    salt,
-                    PASSWORD_HASH_ITERATIONS,
-                )
-                username_matches = hmac.compare_digest(username.encode("utf-8"), expected_username.encode("utf-8"))
-                password_matches = hmac.compare_digest(candidate_hash, expected_hash)
-                if username_matches and password_matches:
-                    st.session_state.authenticated = True
-                    st.rerun()
-                st.error("Incorrect username or password.")
+                    if account is not None:
+                        st.info("An account already exists for this app. Use the Sign in tab.")
+                    else:
+                        username = username.strip()
+                        if not username:
+                            st.error("Enter a username.")
+                        elif len(password) < 12:
+                            st.error("Choose a password with at least 12 characters.")
+                        elif password != confirm_password:
+                            st.error("The passwords do not match.")
+                        elif create_local_account(username, password):
+                            st.session_state.account_created = True
+                            st.rerun()
     return False
 
 
@@ -539,7 +580,21 @@ def upload_image(label, key):
         type=["jpg", "jpeg", "png"],
         key=key,
     )
-    return Image.open(uploaded).convert("RGB") if uploaded else None
+    if uploaded is None:
+        return None
+
+    try:
+        with Image.open(BytesIO(uploaded.getvalue())) as image:
+            image.load()
+            image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            converted = image.convert("RGB")
+            st.caption(
+                f"Selected: {uploaded.name} ({converted.width} x {converted.height})"
+            )
+            return converted
+    except (OSError, ValueError) as exc:
+        st.error(f"Could not read the selected {label.lower()} image: {exc}")
+        return None
 
 
 def main():
@@ -575,28 +630,29 @@ def main():
         unsafe_allow_html=True,
     )
 
-    content_column, style_column = st.columns(2, gap="large")
-    with content_column:
-        with st.container(border=True):
-            st.markdown(
-                '<div class="upload-card"><h3><span class="step">01</span>Content photo</h3></div>',
-                unsafe_allow_html=True,
-            )
-            st.caption("The photo you want to transform.")
-            content_image = upload_image("Content", "content")
-            if content_image:
-                display_image(content_image, "Content photo")
+    with st.container(key="upload-grid"):
+        content_column, style_column = st.columns(2, gap="large")
+        with content_column:
+            with st.container(border=True):
+                st.markdown(
+                    '<div class="upload-card"><h3><span class="step">01</span>Content photo</h3></div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption("The photo you want to transform.")
+                content_image = upload_image("Content", "content")
+                if content_image:
+                    display_image(content_image, "Content photo")
 
-    with style_column:
-        with st.container(border=True):
-            st.markdown(
-                '<div class="upload-card"><h3><span class="step">02</span>Style artwork</h3></div>',
-                unsafe_allow_html=True,
-            )
-            st.caption("The artwork whose colours and textures you want to apply.")
-            style_image = upload_image("Style", "style")
-            if style_image:
-                display_image(style_image, "Style artwork")
+        with style_column:
+            with st.container(border=True):
+                st.markdown(
+                    '<div class="upload-card"><h3><span class="step">02</span>Style artwork</h3></div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption("The artwork whose colours and textures you want to apply.")
+                style_image = upload_image("Style", "style")
+                if style_image:
+                    display_image(style_image, "Style artwork")
 
     with st.container(border=True):
         alpha = st.slider("Style strength", min_value=0.0, max_value=1.0, value=1.0, step=0.05)
@@ -628,14 +684,18 @@ def main():
 
             with st.spinner("Creating your image..."):
                 try:
-                    encoder, decoder = load_models(vgg_path, decoder_path)
+                    import torch
+                    from torchvision import transforms
+
+                    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                    encoder, decoder = load_models(vgg_path, decoder_path, device)
                     stylized_image = style_transfer(
                         content_image,
                         style_image,
                         encoder,
                         decoder,
                         alpha,
-                        DEVICE,
+                        device,
                     )
                     output = stylized_image.detach().cpu().clone().squeeze(0).clamp(0, 1)
                     pil_output = transforms.ToPILImage()(output)
