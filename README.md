@@ -189,7 +189,9 @@ Image_Makeover/
   persistent `mongodb+srv://` DNS resolution timeout on Render, use the
   Standard Connection String from Atlas as described above, then redeploy.
 - **Slow processing:** CPU inference is supported but can be slower; install a
-  compatible CUDA-enabled PyTorch build to use an NVIDIA GPU.
+  compatible CUDA-enabled PyTorch build to use an NVIDIA GPU. Inference is
+  capped at 256 pixels on the longest side to reduce memory use on Render's
+  free instance, so generated results have lower resolution.
 - **Forgot the local password:** Stop Streamlit, remove `.streamlit/auth.db`,
   restart the app, and create the account again.
 

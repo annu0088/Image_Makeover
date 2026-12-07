@@ -31,6 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 AUTH_DB = BASE_DIR / ".streamlit" / "auth.db"
 SESSION_COOKIE_NAME = "image_makeover_session"
+INFERENCE_MAX_SIDE = 256
 
 
 def resolve_checkpoint(explicit_path, candidates):
@@ -99,17 +100,19 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
     from torchvision import transforms
     from utils.utils import adaptive_instance_normalization
 
-    content_transform = transforms.Compose([
-        transforms.Resize(512),
-        transforms.ToTensor()
-    ])
-
-    style_transform = transforms.Compose([
-        transforms.Resize(512),
-        transforms.ToTensor()
-    ])
-    content_image = content_transform(content_image).unsqueeze(0).to(device)
-    style_image = style_transform(style_image).unsqueeze(0).to(device)
+    content_image = content_image.copy()
+    content_image.thumbnail(
+        (INFERENCE_MAX_SIDE, INFERENCE_MAX_SIDE),
+        Image.Resampling.LANCZOS,
+    )
+    style_image = style_image.copy()
+    style_image.thumbnail(
+        (INFERENCE_MAX_SIDE, INFERENCE_MAX_SIDE),
+        Image.Resampling.LANCZOS,
+    )
+    to_tensor = transforms.ToTensor()
+    content_image = to_tensor(content_image).unsqueeze(0).to(device)
+    style_image = to_tensor(style_image).unsqueeze(0).to(device)
 
     with torch.no_grad():
         content_feats = encoder(content_image, is_test=True)
