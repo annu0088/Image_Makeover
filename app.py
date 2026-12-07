@@ -1,8 +1,6 @@
-import base64
 from io import BytesIO
 import hashlib
 import hmac
-from html import escape
 import os
 from pathlib import Path
 import secrets
@@ -81,20 +79,7 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
 
 
 def display_image(image, caption):
-    image_uri = image_data_uri(image)
-    safe_caption = escape(caption)
-    st.html(
-        f'<figure class="image-preview">'
-        f'<img src="{image_uri}" alt="{safe_caption}">'
-        f'<figcaption>{safe_caption}</figcaption></figure>'
-    )
-
-
-def image_data_uri(image):
-    buffer = BytesIO()
-    image.save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+    st.image(image, caption=caption, use_container_width=True)
 
 
 def add_visual_style():
@@ -356,6 +341,8 @@ def add_visual_style():
             border-color: var(--line);
         }
         [data-testid="stImage"] img {
+            max-height: 520px;
+            object-fit: contain;
             border: 1px solid rgba(220, 210, 255, .14);
             border-radius: 16px;
             transition: transform .28s ease, box-shadow .28s ease, border-color .28s ease;
@@ -364,33 +351,6 @@ def add_visual_style():
             transform: translateY(-4px) scale(1.015);
             border-color: rgba(180, 143, 255, .75);
             box-shadow: 0 14px 34px rgba(119, 73, 255, .25);
-        }
-        .image-preview {
-            width: 100%;
-            margin: 0;
-        }
-        .image-preview img {
-            display: block;
-            width: 100%;
-            object-fit: contain;
-            border: 1px solid rgba(220, 210, 255, .14);
-            border-radius: 16px;
-            background: rgba(15, 14, 33, .85);
-            transition: transform .28s ease, box-shadow .28s ease, border-color .28s ease;
-        }
-        .image-preview img {
-            max-height: 520px;
-        }
-        .image-preview img:hover {
-            transform: translateY(-4px) scale(1.015);
-            border-color: rgba(180, 143, 255, .75);
-            box-shadow: 0 14px 34px rgba(119, 73, 255, .25);
-        }
-        .image-preview figcaption {
-            padding: .55rem .15rem .8rem;
-            color: var(--muted);
-            text-align: center;
-            font-size: .9rem;
         }
         [data-testid="stButton"] button[kind="primary"],
         [data-testid="stFormSubmitButton"] button,
