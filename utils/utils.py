@@ -7,6 +7,30 @@ import torchvision
 import torchvision.transforms as transforms
 
 
+def calc_mean_std(features, eps=1e-5):
+    batch_size, channels = features.shape[:2]
+    flattened = features.reshape(batch_size, channels, -1)
+    mean = flattened.mean(dim=2).reshape(batch_size, channels, 1, 1)
+    std = (flattened.var(dim=2, unbiased=False) + eps).sqrt().reshape(
+        batch_size, channels, 1, 1
+    )
+    return mean, std
+
+
+def adaptive_instance_normalization(content_features, style_features):
+    if content_features.size()[:2] != style_features.size()[:2]:
+        raise ValueError(
+            "Content and style features must have the same batch size and channel count"
+        )
+
+    content_mean, content_std = calc_mean_std(content_features)
+    style_mean, style_std = calc_mean_std(style_features)
+    normalized_content = (
+        (content_features - content_mean) / content_std
+    )
+    return normalized_content * style_std + style_mean
+
+
 
 # make a data set:
 class ImageFolderDataset(Dataset):
