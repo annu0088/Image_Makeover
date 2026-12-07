@@ -20,7 +20,8 @@ result as a PNG.
 - Adjust the strength of the applied style.
 - Preview both inputs and download the finished PNG.
 - Responsive Streamlit interface with animated rainbow accents.
-- First-run account setup and sign-in.
+- MongoDB-backed single-account sign-in with sessions that survive page reloads.
+- Per-account history of uploaded images and generated makeovers.
 - Automatically uses CUDA when available; otherwise runs on CPU.
 
 ## How it works
@@ -40,6 +41,7 @@ output image.
 - Python
 - The packages listed in [`requirements.txt`](requirements.txt)
 - VGG and decoder model checkpoints (see [Model checkpoints](#model-checkpoints))
+- A MongoDB Atlas connection string (see [Database setup](#database-setup))
 
 ## Installation
 
@@ -69,14 +71,52 @@ models/
 └── decoder.pth
 ```
 
-The app also checks the project root and the configured experiment paths for
-alternative checkpoint filenames. You can override the paths with environment
-variables:
+The app checks the project root and `models/` for the expected checkpoint
+filenames. Override their paths with environment variables:
 
 ```powershell
 $env:VGG_CHECKPOINT = "C:\path\to\vgg_normalised.pth"
 $env:DECODER_CHECKPOINT = "C:\path\to\decoder.pth"
 ```
+
+The checkpoint files are gitignored, so a Git-based Render deploy will not
+include your local copies. Provide both files to the deployment using mounted
+storage or another private distribution method, then set `VGG_CHECKPOINT` and
+`DECODER_CHECKPOINT` to their paths. Only add the weights to Git if you have
+permission to redistribute them and the repository can accommodate their size.
+Do not deploy until both files are available to the service.
+
+## Database setup
+
+Create a MongoDB Atlas cluster and database user. Copy `.env.example` to `.env`
+and set your connection string there:
+
+```text
+MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>/<database>
+MONGODB_DATABASE=image_makeover
+```
+
+Replace the example URI with your real Atlas connection string; URL-encode any
+special characters in the password. The app loads `.env` locally. The app
+connects directly to Atlas from the server with PyMongo; a browser-side API key
+is not used. In Render, add `MONGODB_URI` and (optionally)
+`MONGODB_DATABASE` under the service's **Environment** settings instead of
+uploading `.env`. Keep the connection string private; `.env` is gitignored.
+Allow the Render service to connect to the Atlas cluster in Atlas Network
+Access.
+
+The app creates these collections and indexes automatically:
+
+- `users`: the single account, with a salted password hash (never the password).
+- `sessions`: opaque sign-in sessions; logging out revokes the active session.
+- `image_history`: resized uploaded photos and generated results stored as JPEG
+  binary data, associated with the account.
+
+The sign-in cookie survives page reloads and remains valid until logout (or
+until the browser's ten-year cookie limit). Existing local credentials in
+`.streamlit/auth.db` are migrated to MongoDB on first connection if present.
+Uploaded photos are reduced to at most 1024 pixels on the longest side before
+being stored. The app displays the most recent 20 history items.
 
 ## Start the app
 
@@ -89,12 +129,8 @@ Open the local URL printed by Streamlit in your browser.
 ### First sign-in
 
 On the first launch, create a username and a password of at least 12 characters.
-The app stores a salted password hash in `.streamlit/auth.db`; it does not store
-the password as plain text. This local database is gitignored.
-
-To reset the local account, stop the app, remove `.streamlit/auth.db`, and start
-the app again. The account is local to this app installation; use persistent
-storage if deploying somewhere that does not retain local files.
+The account and password hash are stored in MongoDB. This app currently supports
+one account; use **Sign out** to revoke the active browser session.
 
 ## Use
 
@@ -109,6 +145,7 @@ storage if deploying somewhere that does not retain local files.
 ```text
 Image_Makeover/
 |-- app.py                 # Streamlit UI, login, and image-transfer flow
+|-- database.py            # MongoDB account, session, and image-history storage
 |-- content_data/          # Example content photos
 |-- style_data/            # Example style artworks
 |-- models/                # Local model checkpoints (not tracked by Git)
@@ -116,13 +153,17 @@ Image_Makeover/
 |   |-- models.py          # VGG encoder and image decoder
 |   |-- utils.py           # AdaIN and image utilities
 |-- requirements.txt
+|-- tests/
+|   |-- test_database.py
 |-- README.md
 ```
 
 ## Troubleshooting
 
 - **Checkpoint not found:** Confirm both model files are present under `models/`
-  or set `VGG_CHECKPOINT` and `DECODER_CHECKPOINT`.
+  in the deployed service or set `VGG_CHECKPOINT` and `DECODER_CHECKPOINT`.
+- **MongoDB connection failed:** Set `MONGODB_URI` in the local environment or
+  Render service settings, and allow the service to access the Atlas cluster.
 - **Slow processing:** CPU inference is supported but can be slower; install a
   compatible CUDA-enabled PyTorch build to use an NVIDIA GPU.
 - **Forgot the local password:** Stop Streamlit, remove `.streamlit/auth.db`,

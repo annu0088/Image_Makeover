@@ -1,31 +1,74 @@
 import base64
-from io import BytesIO
 import hashlib
-import hmac
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from html import escape
 import os
 from pathlib import Path
-import secrets
-import sqlite3
 
+import extra_streamlit_components as stx
 import streamlit as st
+from dotenv import load_dotenv
 from PIL import Image
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+from database import (
+    create_account,
+    create_session,
+    delete_session,
+    get_account,
+    get_image_history,
+    get_session_username,
+    initialize_database,
+    save_image_history,
+    save_result_history,
+    verify_password,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 AUTH_DB = BASE_DIR / ".streamlit" / "auth.db"
-PASSWORD_HASH_ITERATIONS = 600_000
+SESSION_COOKIE_NAME = "image_makeover_session"
 
 
 def resolve_checkpoint(explicit_path, candidates):
     if explicit_path:
-        return Path(explicit_path).expanduser()
+        path = Path(explicit_path).expanduser()
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        return path if path.is_file() else None
 
     for candidate in candidates:
         path = BASE_DIR / candidate
         if path.is_file():
             return path
     return None
+
+
+@st.cache_resource
+def get_database():
+    uri = os.getenv("MONGODB_URI")
+    if not uri:
+        raise RuntimeError(
+            "Set MONGODB_URI to your MongoDB Atlas connection string."
+        )
+
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+    try:
+        client.admin.command("ping")
+        database = client[os.getenv("MONGODB_DATABASE", "image_makeover")]
+        initialize_database(database, AUTH_DB)
+        return database
+    except (PyMongoError, RuntimeError):
+        client.close()
+        raise
+
+
+@st.fragment
+def get_cookie_manager():
+    return stx.CookieManager(key="image-makeover-cookie-manager")
 
 
 @st.cache_resource
@@ -436,59 +479,21 @@ def add_visual_style():
     )
 
 
-def get_local_account():
-    try:
-        AUTH_DB.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(AUTH_DB) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS account (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    username TEXT NOT NULL,
-                    password_salt BLOB NOT NULL,
-                    password_hash BLOB NOT NULL
-                )
-                """
-            )
-            return connection.execute(
-                "SELECT username, password_salt, password_hash FROM account WHERE id = 1"
-            ).fetchone()
-    except (OSError, sqlite3.Error) as exc:
-        st.error(f"Could not access local login storage: {exc}")
-        st.stop()
-
-
-def create_local_account(username, password):
-    salt = secrets.token_bytes(16)
-    password_hash = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        salt,
-        PASSWORD_HASH_ITERATIONS,
-    )
-    try:
-        with sqlite3.connect(AUTH_DB) as connection:
-            connection.execute(
-                """
-                INSERT INTO account (id, username, password_salt, password_hash)
-                VALUES (1, ?, ?, ?)
-                """,
-                (username, salt, password_hash),
-            )
-    except sqlite3.IntegrityError:
-        st.error("An account was created in another session. Please sign in.")
-        return False
-    except sqlite3.Error as exc:
-        st.error(f"Could not save the local account: {exc}")
-        return False
-    return True
-
-
-def login_gate():
-    if st.session_state.get("authenticated", False):
+def login_gate(database, cookie_manager):
+    token = cookie_manager.get(cookie=SESSION_COOKIE_NAME)
+    if token:
+        username = get_session_username(database, token)
+        if username:
+            st.session_state.authenticated = True
+            st.session_state.username = username
+            return True
+        cookie_manager.delete(cookie=SESSION_COOKIE_NAME)
+        st.session_state.pop("authenticated", None)
+        st.session_state.pop("username", None)
+    elif st.session_state.get("authenticated", False):
         return True
 
-    account = get_local_account()
+    account = get_account(database)
     columns = st.columns([1, 1.2, 1])
     with columns[1]:
         sign_in_tab, create_account_tab = st.tabs(["Sign in", "Create account"])
@@ -519,20 +524,20 @@ def login_gate():
                         )
 
                     if submitted:
-                        expected_username, salt, expected_hash = account
-                        candidate_hash = hashlib.pbkdf2_hmac(
-                            "sha256",
-                            password.encode("utf-8"),
-                            salt,
-                            PASSWORD_HASH_ITERATIONS,
-                        )
-                        username_matches = hmac.compare_digest(
-                            username.encode("utf-8"),
-                            expected_username.encode("utf-8"),
-                        )
-                        password_matches = hmac.compare_digest(candidate_hash, expected_hash)
-                        if username_matches and password_matches:
+                        if verify_password(account, username.strip(), password):
+                            token = create_session(database, account["username"])
+                            cookie_manager.set(
+                                SESSION_COOKIE_NAME,
+                                token,
+                                expires_at=datetime.now(timezone.utc)
+                                + timedelta(days=3650),
+                                secure=str(getattr(st.context, "url", "")).startswith(
+                                    "https://"
+                                ),
+                                same_site="lax",
+                            )
                             st.session_state.authenticated = True
+                            st.session_state.username = account["username"]
                             st.rerun()
                         st.error("Incorrect username or password.")
 
@@ -568,13 +573,22 @@ def login_gate():
                             st.error("Choose a password with at least 12 characters.")
                         elif password != confirm_password:
                             st.error("The passwords do not match.")
-                        elif create_local_account(username, password):
-                            st.session_state.account_created = True
-                            st.rerun()
+                        else:
+                            try:
+                                created = create_account(database, username, password)
+                            except PyMongoError as exc:
+                                st.error(f"Could not create the account: {exc}")
+                            else:
+                                if created:
+                                    st.session_state.account_created = True
+                                    st.rerun()
+                                st.error(
+                                    "An account already exists for this app. Please sign in."
+                                )
     return False
 
 
-def upload_image(label, key):
+def upload_image(database, username, label, key, kind):
     uploaded = st.file_uploader(
         f"{label} image",
         type=["jpg", "jpeg", "png"],
@@ -591,16 +605,79 @@ def upload_image(label, key):
             st.caption(
                 f"Selected: {uploaded.name} ({converted.width} x {converted.height})"
             )
+            upload_id = getattr(uploaded, "file_id", None)
+            if upload_id is None:
+                upload_id = hashlib.sha256(uploaded.getvalue()).hexdigest()
+            upload_id = str(upload_id)
+            session_key = f"history_upload_{kind}"
+            if st.session_state.get(session_key) != upload_id:
+                try:
+                    save_image_history(
+                        database,
+                        username,
+                        kind,
+                        converted,
+                        uploaded.name,
+                        upload_id,
+                    )
+                except PyMongoError as exc:
+                    st.error(f"Could not save this image to your history: {exc}")
+                else:
+                    st.session_state[session_key] = upload_id
             return converted
     except (OSError, ValueError) as exc:
         st.error(f"Could not read the selected {label.lower()} image: {exc}")
         return None
 
 
+def display_image_history(database, username):
+    show_history_key = "show_image_history"
+    if st.button(
+        "Hide image history" if st.session_state.get(show_history_key) else "Show image history",
+        key="toggle-image-history",
+    ):
+        st.session_state[show_history_key] = not st.session_state.get(
+            show_history_key, False
+        )
+
+    if not st.session_state.get(show_history_key):
+        return
+
+    st.subheader("Your image history")
+    try:
+        records = get_image_history(database, username)
+    except PyMongoError as exc:
+        st.error(f"Could not load your image history: {exc}")
+        return
+
+    if not records:
+        st.info("Uploaded images and makeovers will appear here.")
+        return
+
+    for record in records:
+        history_image = Image.open(
+            BytesIO(bytes(record["image_data"]))
+        ).convert("RGB")
+        display_image(
+            history_image,
+            f"{record['kind'].title()}: {record['filename']}",
+        )
+        created_at = record["created_at"]
+        st.caption(created_at.strftime("%Y-%m-%d %H:%M UTC"))
+
+
 def main():
     st.set_page_config(page_title="Image Makeover", page_icon="🎨", layout="wide")
     add_visual_style()
-    if not login_gate():
+    try:
+        database = get_database()
+        cookie_manager = get_cookie_manager()
+        authenticated = login_gate(database, cookie_manager)
+    except (RuntimeError, PyMongoError) as exc:
+        st.error(f"Database connection failed. Check MONGODB_URI: {exc}")
+        st.stop()
+
+    if not authenticated:
         st.stop()
 
     with st.container(key="app-navbar"):
@@ -617,8 +694,17 @@ def main():
             )
         with action_column:
             if st.button("Sign out", width="stretch"):
-                st.session_state.authenticated = False
-                st.rerun()
+                token = cookie_manager.get(cookie=SESSION_COOKIE_NAME)
+                try:
+                    delete_session(database, token)
+                except PyMongoError as exc:
+                    st.error(f"Could not revoke this sign-in session: {exc}")
+                else:
+                    if token:
+                        cookie_manager.delete(cookie=SESSION_COOKIE_NAME)
+                    st.session_state.pop("authenticated", None)
+                    st.session_state.pop("username", None)
+                    st.rerun()
 
     st.markdown(
         """
@@ -639,7 +725,13 @@ def main():
                     unsafe_allow_html=True,
                 )
                 st.caption("The photo you want to transform.")
-                content_image = upload_image("Content", "content")
+                content_image = upload_image(
+                    database,
+                    st.session_state.username,
+                    "Content",
+                    "content",
+                    "content",
+                )
                 if content_image:
                     display_image(content_image, "Content photo")
 
@@ -650,36 +742,61 @@ def main():
                     unsafe_allow_html=True,
                 )
                 st.caption("The artwork whose colours and textures you want to apply.")
-                style_image = upload_image("Style", "style")
+                style_image = upload_image(
+                    database,
+                    st.session_state.username,
+                    "Style",
+                    "style",
+                    "style",
+                )
                 if style_image:
                     display_image(style_image, "Style artwork")
 
     with st.container(border=True):
         alpha = st.slider("Style strength", min_value=0.0, max_value=1.0, value=1.0, step=0.05)
 
+    display_image_history(database, st.session_state.username)
+
     if content_image and style_image:
+        vgg_path = resolve_checkpoint(
+            os.getenv("VGG_CHECKPOINT"),
+            [Path("vgg_normalised.pth"), Path("models/vgg_normalised.pth")],
+        )
+        decoder_path = resolve_checkpoint(
+            os.getenv("DECODER_CHECKPOINT"),
+            [
+                Path("decoder_final.pth"),
+                Path("models/decoder.pth"),
+                Path("models/decoder_final.pth"),
+                Path("experiment/final_exp/decoder_final.pth"),
+            ],
+        )
+        if vgg_path is None:
+            st.warning(
+                "The VGG checkpoint is missing from this deployment. Add "
+                "vgg_normalised.pth to the deployed files or set VGG_CHECKPOINT."
+            )
+        if decoder_path is None:
+            st.warning(
+                "The decoder checkpoint is missing from this deployment. Add "
+                "decoder.pth to the deployed files or set DECODER_CHECKPOINT."
+            )
+
         action_columns = st.columns([1, 2, 1])
         with action_columns[1]:
             create_artwork = st.button("Create my makeover", type="primary", width="stretch")
         if create_artwork:
-            vgg_path = resolve_checkpoint(
-                os.getenv("VGG_CHECKPOINT"),
-                [Path("vgg_normalised.pth"), Path("models/vgg_normalised.pth")],
-            )
-            decoder_path = resolve_checkpoint(
-                os.getenv("DECODER_CHECKPOINT"),
-                [
-                    Path("decoder_final.pth"),
-                    Path("models/decoder.pth"),
-                    Path("models/decoder_final.pth"),
-                    Path("experiment/final_exp/decoder_final.pth"),
-                ],
-            )
             if vgg_path is None:
-                st.error("VGG checkpoint not found. Set VGG_CHECKPOINT or place vgg_normalised.pth in the app folder.")
+                st.error(
+                    "VGG checkpoint is missing. Add vgg_normalised.pth to the "
+                    "deployment or set VGG_CHECKPOINT to its deployed file path."
+                )
                 st.stop()
             if decoder_path is None:
-                st.error("Decoder checkpoint not found. Set DECODER_CHECKPOINT or place decoder_final.pth in the app folder.")
+                st.error(
+                    "Decoder checkpoint is missing. Add decoder.pth to the "
+                    "deployment or set DECODER_CHECKPOINT to its deployed file path."
+                )
                 st.stop()
 
             with st.spinner("Creating your image..."):
@@ -702,6 +819,15 @@ def main():
                 except Exception as exc:
                     st.error(f"Could not create the makeover: {exc}")
                     st.stop()
+
+            try:
+                save_result_history(
+                    database,
+                    st.session_state.username,
+                    pil_output,
+                )
+            except PyMongoError as exc:
+                st.error(f"Could not save this makeover to your history: {exc}")
 
             st.markdown(
                 """
