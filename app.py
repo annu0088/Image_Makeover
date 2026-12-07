@@ -75,6 +75,7 @@ def get_cookie_manager():
 @st.cache_resource
 def load_models(vgg_path, decoder_path, device):
     import torch
+    torch.set_num_threads(1)
     from utils.models import Decoder, VGGEncoder
 
     encoder = VGGEncoder(str(vgg_path)).to(device)
@@ -114,7 +115,7 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
     content_image = to_tensor(content_image).unsqueeze(0).to(device)
     style_image = to_tensor(style_image).unsqueeze(0).to(device)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         content_feats = encoder(content_image, is_test=True)
         style_feats = encoder(style_image, is_test=True)
 

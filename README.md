@@ -191,7 +191,8 @@ Image_Makeover/
 - **Slow processing:** CPU inference is supported but can be slower; install a
   compatible CUDA-enabled PyTorch build to use an NVIDIA GPU. Inference is
   capped at 256 pixels on the longest side to reduce memory use on Render's
-  free instance, so generated results have lower resolution.
+  free instance, so generated results have lower resolution. CPU inference uses
+  one PyTorch thread to avoid oversubscribing the small free instance.
 - **Forgot the local password:** Stop Streamlit, remove `.streamlit/auth.db`,
   restart the app, and create the account again.
 
