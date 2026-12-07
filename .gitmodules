@@ -1,0 +1,3 @@
+[submodule "private_models"]
+	path = private_models
+	url = https://github.com/annu0088/Image_Makeover_Checkpoints.git

@@ -760,11 +760,16 @@ def main():
     if content_image and style_image:
         vgg_path = resolve_checkpoint(
             os.getenv("VGG_CHECKPOINT"),
-            [Path("vgg_normalised.pth"), Path("models/vgg_normalised.pth")],
+            [
+                Path("private_models/vgg_normalised.pth"),
+                Path("vgg_normalised.pth"),
+                Path("models/vgg_normalised.pth"),
+            ],
         )
         decoder_path = resolve_checkpoint(
             os.getenv("DECODER_CHECKPOINT"),
             [
+                Path("private_models/decoder.pth"),
                 Path("decoder_final.pth"),
                 Path("models/decoder.pth"),
                 Path("models/decoder_final.pth"),

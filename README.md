@@ -50,6 +50,7 @@ From PowerShell:
 ```powershell
 git clone https://github.com/annu0088/Image_Makeover.git
 cd Image_Makeover
+git submodule update --init --recursive
 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -63,16 +64,24 @@ directly with `.venv\Scripts\python.exe`.
 
 ## Model checkpoints
 
-The model weights are not included in Git. Place the trained checkpoints at:
+The model weights are kept in a separate private GitHub repository and checked
+out under `private_models/`; they are not published in this public repository.
+The Render GitHub App must have access to both this repository and the private
+checkpoint repository for Render to fetch the submodule. Local clones need
+access to the private repository and must initialize submodules as shown above.
+If you store the files elsewhere, set `VGG_CHECKPOINT` and `DECODER_CHECKPOINT`
+to their deployed paths.
+
+The expected filenames are:
 
 ```text
-models/
+private_models/
 ├── vgg_normalised.pth
 └── decoder.pth
 ```
 
-The app checks the project root and `models/` for the expected checkpoint
-filenames. Override their paths with environment variables:
+The app also checks the project root and `models/` for local copies. Override
+the default paths with environment variables:
 
 ```powershell
 $env:VGG_CHECKPOINT = "C:\path\to\vgg_normalised.pth"
