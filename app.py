@@ -1,7 +1,12 @@
 import base64
 from io import BytesIO
+import hashlib
+import hmac
+from html import escape
 import os
 from pathlib import Path
+import secrets
+import sqlite3
 
 import streamlit as st
 import torch
@@ -14,6 +19,8 @@ from utils.utils import adaptive_instance_normalization
 
 BASE_DIR = Path(__file__).resolve().parent
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+AUTH_DB = BASE_DIR / ".streamlit" / "auth.db"
+PASSWORD_HASH_ITERATIONS = 600_000
 
 
 def resolve_checkpoint(explicit_path, candidates):
@@ -73,6 +80,16 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
     return stylized_image
 
 
+def display_image(image, caption):
+    image_uri = image_data_uri(image)
+    safe_caption = escape(caption)
+    st.html(
+        f'<figure class="image-preview">'
+        f'<img src="{image_uri}" alt="{safe_caption}">'
+        f'<figcaption>{safe_caption}</figcaption></figure>'
+    )
+
+
 def image_data_uri(image):
     buffer = BytesIO()
     image.save(buffer, format="PNG")
@@ -80,99 +97,614 @@ def image_data_uri(image):
     return f"data:image/png;base64,{encoded}"
 
 
-def display_image(image, caption):
-    st.html(
-        f'<img src="{image_data_uri(image)}" alt="{caption}" '
-        'style="display:block;width:100%;height:auto;">'
+def add_visual_style():
+    st.markdown(
+        """
+        <style>
+        :root {
+            color-scheme: dark;
+            --ink: #f5f3ff;
+            --muted: #aaa7c3;
+            --panel: rgba(20, 19, 42, .78);
+            --line: rgba(198, 185, 255, .18);
+        }
+        [data-testid="stAppViewContainer"] {
+            background:
+                radial-gradient(ellipse at 12% 0%, rgba(107, 67, 219, .22), transparent 40%),
+                radial-gradient(ellipse at 95% 35%, rgba(25, 173, 198, .12), transparent 36%),
+                #090816;
+            color: var(--ink);
+            font-family: 'Segoe UI', sans-serif;
+        }
+        [data-testid="stHeader"] {
+            position: fixed;
+            top: 0;
+            z-index: 999990;
+            background: rgba(9, 8, 22, .9);
+            border-bottom: 1px solid var(--line);
+            backdrop-filter: blur(16px);
+        }
+        [data-testid="stAppViewContainer"]::before {
+            content: "";
+            position: fixed;
+            inset: -100% 0 0;
+            pointer-events: none;
+            z-index: 0;
+            opacity: .58;
+            background-image:
+                radial-gradient(1.5px 1.5px at 12% 18%, #fff 98%, transparent),
+                radial-gradient(1px 1px at 34% 72%, #c9b8ff 98%, transparent),
+                radial-gradient(2px 2px at 55% 40%, #fff 98%, transparent),
+                radial-gradient(1px 1px at 77% 12%, #93e8ff 98%, transparent),
+                radial-gradient(1.5px 1.5px at 90% 82%, #fff 98%, transparent);
+            background-size: 270px 290px;
+            animation: stardrift 24s linear infinite, twinkle 4s ease-in-out infinite alternate;
+        }
+        [data-testid="stAppViewContainer"]::after {
+            content: "";
+            position: fixed;
+            inset: 0;
+            z-index: 999980;
+            pointer-events: none;
+            background:
+                linear-gradient(90deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) left top / 100% 4px no-repeat,
+                linear-gradient(90deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) left bottom / 100% 4px no-repeat,
+                linear-gradient(180deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) left top / 4px 100% no-repeat,
+                linear-gradient(180deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) right top / 4px 100% no-repeat;
+            filter: hue-rotate(0deg);
+            animation: edge-rainbow 10s linear infinite;
+        }
+        @keyframes edge-rainbow {
+            to { filter: hue-rotate(360deg); }
+        }
+        @keyframes stardrift {
+            to { transform: translateY(290px); }
+        }
+        @keyframes twinkle {
+            from { opacity: .2; }
+            to { opacity: .72; }
+        }
+        .main .block-container {
+            position: relative;
+            z-index: 1;
+            max-width: 1240px;
+            padding-top: 4.5rem;
+        }
+        [data-testid="stMainBlockContainer"]:has(.st-key-app-navbar) {
+            padding-top: 8rem;
+        }
+        .st-key-app-navbar {
+            position: fixed !important;
+            top: 60px !important;
+            left: 0 !important;
+            right: 0 !important;
+            z-index: 999980 !important;
+            box-sizing: border-box;
+            width: 100% !important;
+            max-width: none !important;
+            padding: .55rem max(1.25rem, calc((100vw - 1240px) / 2));
+            border: 2px solid transparent;
+            border-radius: 0 0 18px 18px;
+            background:
+                linear-gradient(rgba(9, 8, 22, .96), rgba(9, 8, 22, .96)) padding-box,
+                linear-gradient(100deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) border-box;
+            background-size: 100% 100%, 200% 100%;
+            backdrop-filter: blur(18px);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, .22);
+            animation: navbar-rainbow 6s linear infinite;
+        }
+        @keyframes navbar-rainbow {
+            to { background-position: 0 0, 200% 0; }
+        }
+        .st-key-app-navbar [data-testid="stHorizontalBlock"] {
+            align-items: center;
+        }
+        .nav-brand {
+            display: flex;
+            align-items: center;
+            gap: .75rem;
+            min-height: 2.8rem;
+        }
+        .nav-mark {
+            display: grid;
+            width: 2.35rem;
+            height: 2.35rem;
+            place-items: center;
+            border: 1px solid rgba(198, 185, 255, .3);
+            border-radius: 12px;
+            color: #fff;
+            background: linear-gradient(135deg, #7548e8, #d653bc);
+            font-weight: 800;
+        }
+        .nav-brand strong {
+            display: block;
+            color: var(--ink);
+            font-size: 1rem;
+        }
+        .nav-brand small {
+            display: block;
+            color: var(--muted);
+            font-size: .75rem;
+            white-space: nowrap;
+        }
+        .auth-card {
+            text-align: center;
+            padding: .2rem .25rem .7rem;
+        }
+        .auth-card h1 {
+            font-size: clamp(1.8rem, 4vw, 2.5rem);
+        }
+        .auth-card p {
+            margin: .55rem 0 0;
+        }
+        .hero {
+            position: relative;
+            overflow: hidden;
+            padding: clamp(1.5rem, 4vw, 2.6rem);
+            margin: .5rem 0 1.2rem;
+            border: 1px solid var(--line);
+            border-radius: 28px;
+            background: linear-gradient(120deg, rgba(28, 25, 59, .93), rgba(19, 24, 47, .78));
+            box-shadow: 0 24px 80px rgba(0, 0, 0, .28);
+        }
+        .hero::after {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            height: 3px;
+            background: linear-gradient(90deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb);
+            background-size: 200% 100%;
+            animation: rainbowflow 6s linear infinite;
+        }
+        @keyframes rainbowflow {
+            to { background-position: 200% 0; }
+        }
+        .hero h1, .login-card h1, .auth-card h1 {
+            margin: 0;
+            font-family: 'Segoe UI', sans-serif;
+            font-size: clamp(2.2rem, 6vw, 4rem);
+            line-height: 1.08;
+            letter-spacing: -.055em;
+            background: linear-gradient(100deg, #fff 10%, #f5b5ff 43%, #9deaff 77%, #fff 100%);
+            background-clip: text;
+            -webkit-background-clip: text;
+            color: transparent;
+        }
+        .hero p, .login-card p, .auth-card p {
+            color: var(--muted);
+            margin: .8rem 0 0;
+            font-size: 1.05rem;
+        }
+        .hero .eyebrow {
+            margin: 0 0 .65rem;
+            color: #d3b8ff;
+            font-size: .75rem;
+            font-weight: 700;
+            letter-spacing: .16em;
+        }
+        .section-heading {
+            margin: 1.5rem 0 1rem;
+            text-align: center;
+        }
+        .section-heading h2 {
+            margin-bottom: .35rem;
+            color: var(--ink);
+            font-size: clamp(1.45rem, 3vw, 2rem);
+        }
+        .section-heading p {
+            margin: 0;
+            color: var(--muted);
+        }
+        .upload-card h3 {
+            margin: 0;
+            color: var(--ink);
+            font-size: 1.15rem;
+        }
+        .upload-card .step {
+            display: inline-flex;
+            width: 2rem;
+            height: 2rem;
+            align-items: center;
+            justify-content: center;
+            margin-right: .55rem;
+            border: 1px solid var(--line);
+            border-radius: 50%;
+            color: #dfc7ff;
+            background: rgba(130, 85, 220, .18);
+            font-size: .8rem;
+        }
+        .session-card {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 1rem;
+            color: var(--muted);
+        }
+        .session-card p {
+            margin: 0;
+        }
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            border: 1px solid transparent;
+            border-radius: 20px;
+            background:
+                linear-gradient(var(--panel), var(--panel)) padding-box,
+                linear-gradient(120deg, #ff6bcb, #ffcf70, #7dffa8, #67ddff, #ab83ff, #ff6bcb) border-box;
+            background-size: 100% 100%, 200% 100%;
+            animation: container-rainbow 10s linear infinite;
+        }
+        @keyframes container-rainbow {
+            to { background-position: 0 0, 200% 0; }
+        }
+        [data-testid="stWidgetLabel"] p,
+        [data-testid="stSlider"] label {
+            color: var(--ink);
+        }
+        [data-testid="stTextInput"] input {
+            color: var(--ink);
+            background: rgba(15, 14, 33, .85);
+            border-color: var(--line);
+        }
+        [data-baseweb="select"] > div {
+            color: var(--ink);
+            background: rgba(15, 14, 33, .85);
+            border-color: var(--line);
+        }
+        [data-testid="stFileUploader"] section {
+            background: rgba(15, 14, 33, .55);
+            border-color: var(--line);
+        }
+        [data-testid="stImage"] img {
+            border: 1px solid rgba(220, 210, 255, .14);
+            border-radius: 16px;
+            transition: transform .28s ease, box-shadow .28s ease, border-color .28s ease;
+        }
+        [data-testid="stImage"] img:hover {
+            transform: translateY(-4px) scale(1.015);
+            border-color: rgba(180, 143, 255, .75);
+            box-shadow: 0 14px 34px rgba(119, 73, 255, .25);
+        }
+        .image-preview {
+            width: 100%;
+            margin: 0;
+        }
+        .image-preview img {
+            display: block;
+            width: 100%;
+            object-fit: contain;
+            border: 1px solid rgba(220, 210, 255, .14);
+            border-radius: 16px;
+            background: rgba(15, 14, 33, .85);
+            transition: transform .28s ease, box-shadow .28s ease, border-color .28s ease;
+        }
+        .image-preview img {
+            max-height: 520px;
+        }
+        .image-preview img:hover {
+            transform: translateY(-4px) scale(1.015);
+            border-color: rgba(180, 143, 255, .75);
+            box-shadow: 0 14px 34px rgba(119, 73, 255, .25);
+        }
+        .image-preview figcaption {
+            padding: .55rem .15rem .8rem;
+            color: var(--muted);
+            text-align: center;
+            font-size: .9rem;
+        }
+        [data-testid="stButton"] button[kind="primary"],
+        [data-testid="stFormSubmitButton"] button,
+        [data-testid="stDownloadButton"] button {
+            border: 0;
+            border-radius: 13px;
+            color: #fff;
+            font-weight: 700;
+            background: linear-gradient(105deg, #7548e8, #b34dd8 55%, #e35eac);
+            box-shadow: 0 8px 26px rgba(160, 76, 222, .25);
+            transition: transform .2s ease, box-shadow .2s ease, filter .2s ease;
+        }
+        [data-testid="stButton"] button:not([kind="primary"]) {
+            border: 1px solid var(--line);
+            border-radius: 13px;
+            color: var(--ink);
+            background: rgba(35, 32, 68, .75);
+            transition: transform .2s ease, border-color .2s ease;
+        }
+        [data-testid="stButton"] button[kind="primary"]:hover,
+        [data-testid="stFormSubmitButton"] button:hover,
+        [data-testid="stDownloadButton"] button:hover {
+            transform: translateY(-2px);
+            filter: brightness(1.12);
+            box-shadow: 0 12px 32px rgba(185, 83, 239, .4);
+        }
+        [data-testid="stButton"] button:not([kind="primary"]):hover {
+            transform: translateY(-2px);
+            border-color: rgba(180, 143, 255, .75);
+        }
+        [data-testid="stCaptionContainer"], [data-testid="stMarkdownContainer"] {
+            color: var(--muted);
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: .01ms !important;
+                animation-iteration-count: 1 !important;
+                scroll-behavior: auto !important;
+                transition-duration: .01ms !important;
+            }
+        }
+        @media (max-width: 640px) {
+            [data-testid="stMainBlockContainer"]:has(.st-key-app-navbar) {
+                padding-top: 8.5rem;
+            }
+            .st-key-app-navbar {
+                padding-right: 1rem;
+                padding-left: 1rem;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
 
 
-def save_image(image, path):
-    image = image.cpu().clone()
-    image = image.squeeze(0)
-    image = image.clamp(0, 1)
-    image = transforms.ToPILImage()(image)
-    image.save(path)
+def get_local_account():
+    try:
+        AUTH_DB.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(AUTH_DB) as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS account (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    username TEXT NOT NULL,
+                    password_salt BLOB NOT NULL,
+                    password_hash BLOB NOT NULL
+                )
+                """
+            )
+            return connection.execute(
+                "SELECT username, password_salt, password_hash FROM account WHERE id = 1"
+            ).fetchone()
+    except (OSError, sqlite3.Error) as exc:
+        st.error(f"Could not access local login storage: {exc}")
+        st.stop()
+
+
+def create_local_account(username, password):
+    salt = secrets.token_bytes(16)
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        PASSWORD_HASH_ITERATIONS,
+    )
+    try:
+        with sqlite3.connect(AUTH_DB) as connection:
+            connection.execute(
+                """
+                INSERT INTO account (id, username, password_salt, password_hash)
+                VALUES (1, ?, ?, ?)
+                """,
+                (username, salt, password_hash),
+            )
+    except sqlite3.IntegrityError:
+        st.error("An account was created in another session. Please sign in.")
+        return False
+    except sqlite3.Error as exc:
+        st.error(f"Could not save the local account: {exc}")
+        return False
+    return True
+
+
+def login_gate():
+    if st.session_state.get("authenticated", False):
+        return True
+
+    account = get_local_account()
+    if account is None:
+        columns = st.columns([1, 1.2, 1])
+        with columns[1]:
+            with st.container(border=True):
+                st.markdown(
+                    """
+                    <div class="auth-card">
+                        <h1>Create your account</h1>
+                        <p>Set up your private sign-in to start creating photo makeovers.</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                with st.form("create_account_form", border=False):
+                    username = st.text_input("Choose a username")
+                    password = st.text_input("Create a password", type="password")
+                    confirm_password = st.text_input("Confirm password", type="password")
+                    submitted = st.form_submit_button(
+                        "Create account",
+                        type="primary",
+                        width="stretch",
+                    )
+
+                if submitted:
+                    username = username.strip()
+                    if not username:
+                        st.error("Enter a username.")
+                    elif len(password) < 12:
+                        st.error("Choose a password with at least 12 characters.")
+                    elif password != confirm_password:
+                        st.error("The passwords do not match.")
+                    elif create_local_account(username, password):
+                        st.session_state.account_created = True
+                        st.rerun()
+        return False
+
+    columns = st.columns([1, 1.2, 1])
+    with columns[1]:
+        with st.container(border=True):
+            st.markdown(
+                """
+                <div class="auth-card">
+                    <h1>Welcome to Image Makeover</h1>
+                    <p>Sign in to turn your photos into something extraordinary.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.session_state.pop("account_created", False):
+                st.success("Account created. Sign in to continue.")
+
+            with st.form("login_form", border=False):
+                username = st.text_input("Username")
+                password = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+
+            if submitted:
+                expected_username, salt, expected_hash = account
+                candidate_hash = hashlib.pbkdf2_hmac(
+                    "sha256",
+                    password.encode("utf-8"),
+                    salt,
+                    PASSWORD_HASH_ITERATIONS,
+                )
+                username_matches = hmac.compare_digest(username.encode("utf-8"), expected_username.encode("utf-8"))
+                password_matches = hmac.compare_digest(candidate_hash, expected_hash)
+                if username_matches and password_matches:
+                    st.session_state.authenticated = True
+                    st.rerun()
+                st.error("Incorrect username or password.")
+    return False
+
+
+def upload_image(label, key):
+    uploaded = st.file_uploader(
+        f"{label} image",
+        type=["jpg", "jpeg", "png"],
+        key=key,
+    )
+    return Image.open(uploaded).convert("RGB") if uploaded else None
 
 
 def main():
     st.set_page_config(page_title="Image Makeover", page_icon="🎨", layout="wide")
-    st.title("Image Makeover")
-    st.caption("Apply a style image to a content image with AdaIN.")
-
-    vgg_path = resolve_checkpoint(
-        os.getenv("VGG_CHECKPOINT"),
-        [Path("vgg_normalised.pth"), Path("models/vgg_normalised.pth")],
-    )
-    decoder_path = resolve_checkpoint(
-        os.getenv("DECODER_CHECKPOINT"),
-        [
-            Path("decoder_final.pth"),
-            Path("models/decoder.pth"),
-            Path("models/decoder_final.pth"),
-            Path("experiment/final_exp/decoder_final.pth"),
-        ],
-    )
-
-    if vgg_path is None:
-        st.error("VGG checkpoint not found. Set VGG_CHECKPOINT or place vgg_normalised.pth in the app folder.")
-        st.stop()
-    if decoder_path is None:
-        st.error("Decoder checkpoint not found. Set DECODER_CHECKPOINT or place decoder_final.pth in the app folder.")
+    add_visual_style()
+    if not login_gate():
         st.stop()
 
-    try:
-        encoder, decoder = load_models(vgg_path, decoder_path)
-    except Exception as exc:
-        st.error(f"Could not load model checkpoints: {exc}")
-        st.stop()
-
-    content_upload = st.file_uploader(
-        "Content image",
-        type=["jpg", "jpeg", "png"],
-        key="content",
-    )
-    style_upload = st.file_uploader(
-        "Style image",
-        type=["jpg", "jpeg", "png"],
-        key="style",
-    )
-    alpha = st.slider("Style strength", min_value=0.0, max_value=1.0, value=1.0, step=0.05)
-
-    if content_upload and style_upload:
-        content_image = Image.open(content_upload).convert("RGB")
-        style_image = Image.open(style_upload).convert("RGB")
-
-        col1, col2 = st.columns(2)
-        with col1:
-            display_image(content_image, "Content")
-            st.caption("Content")
-        with col2:
-            display_image(style_image, "Style")
-            st.caption("Style")
-
-        if st.button("Transfer style", type="primary", use_container_width=True):
-            with st.spinner("Creating your image..."):
-                stylized_image = style_transfer(
-                    content_image,
-                    style_image,
-                    encoder,
-                    decoder,
-                    alpha,
-                    DEVICE,
-                )
-                output = stylized_image.detach().cpu().clone().squeeze(0).clamp(0, 1)
-                pil_output = transforms.ToPILImage()(output)
-
-            st.subheader("Result")
-            result_data = image_data_uri(pil_output)
-            display_image(pil_output, "Stylized result")
+    with st.container(key="app-navbar"):
+        brand_column, action_column = st.columns([5, 1.2], vertical_alignment="center")
+        with brand_column:
             st.markdown(
-                f'<a href="{result_data}" download="stylized.png">Download result</a>',
+                """
+                <div class="nav-brand">
+                    <span class="nav-mark">IM</span>
+                    <div><strong>Image Makeover</strong><small>AI creative studio</small></div>
+                </div>
+                """,
                 unsafe_allow_html=True,
             )
+        with action_column:
+            if st.button("Sign out", width="stretch"):
+                st.session_state.authenticated = False
+                st.rerun()
+
+    st.markdown(
+        """
+        <div class="section-heading">
+            <h2>Create your artwork</h2>
+            <p>Upload a photo and an artwork to blend their visual styles.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    content_column, style_column = st.columns(2, gap="large")
+    with content_column:
+        with st.container(border=True):
+            st.markdown(
+                '<div class="upload-card"><h3><span class="step">01</span>Content photo</h3></div>',
+                unsafe_allow_html=True,
+            )
+            st.caption("The photo you want to transform.")
+            content_image = upload_image("Content", "content")
+            if content_image:
+                display_image(content_image, "Content photo")
+
+    with style_column:
+        with st.container(border=True):
+            st.markdown(
+                '<div class="upload-card"><h3><span class="step">02</span>Style artwork</h3></div>',
+                unsafe_allow_html=True,
+            )
+            st.caption("The artwork whose colours and textures you want to apply.")
+            style_image = upload_image("Style", "style")
+            if style_image:
+                display_image(style_image, "Style artwork")
+
+    with st.container(border=True):
+        alpha = st.slider("Style strength", min_value=0.0, max_value=1.0, value=1.0, step=0.05)
+
+    if content_image and style_image:
+        action_columns = st.columns([1, 2, 1])
+        with action_columns[1]:
+            create_artwork = st.button("Create my makeover", type="primary", width="stretch")
+        if create_artwork:
+            vgg_path = resolve_checkpoint(
+                os.getenv("VGG_CHECKPOINT"),
+                [Path("vgg_normalised.pth"), Path("models/vgg_normalised.pth")],
+            )
+            decoder_path = resolve_checkpoint(
+                os.getenv("DECODER_CHECKPOINT"),
+                [
+                    Path("decoder_final.pth"),
+                    Path("models/decoder.pth"),
+                    Path("models/decoder_final.pth"),
+                    Path("experiment/final_exp/decoder_final.pth"),
+                ],
+            )
+            if vgg_path is None:
+                st.error("VGG checkpoint not found. Set VGG_CHECKPOINT or place vgg_normalised.pth in the app folder.")
+                st.stop()
+            if decoder_path is None:
+                st.error("Decoder checkpoint not found. Set DECODER_CHECKPOINT or place decoder_final.pth in the app folder.")
+                st.stop()
+
+            with st.spinner("Creating your image..."):
+                try:
+                    encoder, decoder = load_models(vgg_path, decoder_path)
+                    stylized_image = style_transfer(
+                        content_image,
+                        style_image,
+                        encoder,
+                        decoder,
+                        alpha,
+                        DEVICE,
+                    )
+                    output = stylized_image.detach().cpu().clone().squeeze(0).clamp(0, 1)
+                    pil_output = transforms.ToPILImage()(output)
+                except Exception as exc:
+                    st.error(f"Could not create the makeover: {exc}")
+                    st.stop()
+
+            st.markdown(
+                """
+                <div class="section-heading">
+                    <h2>Your finished artwork</h2>
+                    <p>Preview and download your transformed image.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            with st.container(border=True):
+                display_image(pil_output, "Your finished artwork")
+                download_buffer = BytesIO()
+                pil_output.save(download_buffer, format="PNG")
+                st.download_button(
+                    "Download your makeover",
+                    data=download_buffer.getvalue(),
+                    file_name="image-makeover.png",
+                    mime="image/png",
+                    width="stretch",
+                )
     else:
-        st.info("Upload both a content image and a style image to begin.")
+        st.info("Upload both images above to enable your makeover.")
 
 
 if __name__ == "__main__":

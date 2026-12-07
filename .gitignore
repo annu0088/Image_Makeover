@@ -1,1 +1,3 @@
 models/*.pth
+.streamlit/auth.db*
+.streamlit/secrets.toml
